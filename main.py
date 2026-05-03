@@ -33,6 +33,7 @@ class PyEcoGuardResult:
     threat_intel: Optional[Dict[str, Any]] = None
     supply_chain: Optional[Dict[str, Any]] = None
     refactor_suggestions: Optional[Dict[str, Any]] = None
+    semantic_analysis: Optional[Dict[str, Any]] = None
     
     overall_risk_score: float = 0.0
     overall_status: str = 'unknown'
@@ -50,6 +51,7 @@ class PyEcoGuardResult:
             'threat_intel': self.threat_intel,
             'supply_chain': self.supply_chain,
             'refactor_suggestions': self.refactor_suggestions,
+            'semantic_analysis': self.semantic_analysis,
             'overall_risk_score': self.overall_risk_score,
             'overall_status': self.overall_status,
             'summary': self.summary,
@@ -70,6 +72,8 @@ class PyEcoGuard:
         self._threat_intel = None
         self._supply_chain_detector = None
         self._refactor_analyzer = None
+        self._semantic_analyzer = None
+        self._rasp_protector = None
         
         self._initialized_modules: Dict[str, bool] = {}
     
@@ -112,6 +116,20 @@ class PyEcoGuard:
             self._initialized_modules['refactor_analyzer'] = True
         return self._refactor_analyzer
     
+    def _get_semantic_analyzer(self, use_ml: bool = False):
+        if self._semantic_analyzer is None:
+            from semantic_analyzer import create_semantic_analyzer
+            self._semantic_analyzer = create_semantic_analyzer(self.config, use_ml)
+            self._initialized_modules['semantic_analyzer'] = True
+        return self._semantic_analyzer
+    
+    def _get_rasp_protector(self):
+        if self._rasp_protector is None:
+            from rasp_protector import get_rasp_protector
+            self._rasp_protector = get_rasp_protector()
+            self._initialized_modules['rasp_protector'] = True
+        return self._rasp_protector
+    
     def scan_file(
         self,
         file_path: str,
@@ -119,7 +137,9 @@ class PyEcoGuard:
         enable_nlp: bool = True,
         enable_threat_intel: bool = True,
         enable_supply_chain: bool = True,
-        enable_refactor: bool = True
+        enable_refactor: bool = True,
+        enable_semantic: bool = False,
+        use_ml_model: bool = False
     ) -> PyEcoGuardResult:
         import hashlib
         import time
@@ -211,6 +231,34 @@ class PyEcoGuard:
             except Exception as e:
                 result.warnings.append(f'威胁情报查询出错: {str(e)}')
         
+        if enable_semantic and is_python_file:
+            try:
+                semantic_analyzer = self._get_semantic_analyzer(use_ml=use_ml_model)
+                
+                existing_vulns = []
+                if result.security_scan:
+                    existing_vulns = result.security_scan.get('vulnerabilities', [])
+                
+                semantic_result = semantic_analyzer.analyze_file(
+                    str(file_path),
+                    existing_vulnerabilities=existing_vulns
+                )
+                
+                result.semantic_analysis = semantic_result.to_dict()
+                
+                if semantic_result.false_positive_filtered:
+                    result.warnings.append(
+                        f"语义分析过滤了 {len(semantic_result.false_positive_filtered)} 个误报"
+                    )
+                
+                if semantic_result.high_confidence_findings:
+                    result.warnings.append(
+                        f"语义分析确认了 {len(semantic_result.high_confidence_findings)} 个高置信度漏洞"
+                    )
+                    
+            except Exception as e:
+                result.warnings.append(f'语义分析出错: {str(e)}')
+        
         result.overall_risk_score = self._calculate_overall_risk(result)
         result.overall_status = self._determine_status(result.overall_risk_score)
         result.summary = self._generate_summary(result)
@@ -225,6 +273,8 @@ class PyEcoGuard:
         enable_threat_intel: bool = True,
         enable_supply_chain: bool = True,
         enable_refactor: bool = True,
+        enable_semantic: bool = False,
+        use_ml_model: bool = False,
         recursive: bool = True
     ) -> List[PyEcoGuardResult]:
         directory_path = Path(directory_path)
@@ -236,7 +286,9 @@ class PyEcoGuard:
                 enable_nlp,
                 enable_threat_intel,
                 enable_supply_chain,
-                enable_refactor
+                enable_refactor,
+                enable_semantic,
+                use_ml_model
             )]
         
         results = []
@@ -263,7 +315,9 @@ class PyEcoGuard:
                         enable_nlp,
                         enable_threat_intel,
                         enable_supply_chain,
-                        enable_refactor
+                        enable_refactor,
+                        enable_semantic,
+                        use_ml_model
                     )
                     results.append(result)
             
@@ -398,12 +452,30 @@ class PyEcoGuard:
         risk_score = 0.0
         weight_count = 0
         
+        fp_filtered = 0
+        high_conf_count = 0
+        semantic_risk = 0.0
+        
+        if result.semantic_analysis:
+            fp_filtered = len(result.semantic_analysis.get('false_positive_filtered', []))
+            high_conf_count = len(result.semantic_analysis.get('high_confidence_findings', []))
+            semantic_risk = result.semantic_analysis.get('risk_score', 0.0)
+            
+            risk_score += semantic_risk * 0.3
+            weight_count += 1
+        
         if result.security_scan:
             sec_vulns = result.security_scan.get('vulnerabilities', [])
+            
+            adjusted_vulns = len(sec_vulns) - fp_filtered
+            adjusted_vulns = max(adjusted_vulns, 0)
+            
             if sec_vulns:
                 sec_risk = 0.0
                 for vuln in sec_vulns:
                     severity = vuln.get('severity', 'info')
+                    confidence = vuln.get('confidence', 0.5)
+                    
                     severity_weights = {
                         'critical': 0.3,
                         'high': 0.2,
@@ -411,7 +483,22 @@ class PyEcoGuard:
                         'low': 0.05,
                         'info': 0.02
                     }
-                    sec_risk += severity_weights.get(severity, 0.02)
+                    
+                    base_weight = severity_weights.get(severity, 0.02)
+                    
+                    if confidence > 0.7:
+                        base_weight *= 1.2
+                    elif confidence < 0.3:
+                        base_weight *= 0.5
+                    
+                    sec_risk += base_weight
+                
+                if fp_filtered > 0:
+                    sec_risk *= max(0.3, 1.0 - fp_filtered * 0.2)
+                
+                if high_conf_count > 0:
+                    sec_risk += high_conf_count * 0.1
+                
                 risk_score += min(sec_risk, 0.6)
                 weight_count += 1
         
@@ -557,6 +644,40 @@ def format_output(result: PyEcoGuardResult, output_format: str) -> str:
             if suspicious:
                 lines.append(f"  可疑模式: {', '.join(suspicious)}")
         
+        if result.semantic_analysis:
+            lines.append("-" * 60)
+            lines.append("语义分析结果 (CodeBERT/启发式):")
+            lines.append(f"  总体风险等级: {result.semantic_analysis.get('overall_risk', 'unknown').upper()}")
+            lines.append(f"  风险评分: {result.semantic_analysis.get('risk_score', 0):.2%}")
+            lines.append(f"  分析摘要: {result.semantic_analysis.get('analysis_summary', '')}")
+            
+            contextual_findings = result.semantic_analysis.get('contextual_findings', [])
+            if contextual_findings:
+                lines.append(f"\n  上下文发现 ({len(contextual_findings)} 项):")
+                for i, finding in enumerate(contextual_findings[:5], 1):
+                    func = finding.get('function', 'anonymous')
+                    risk = finding.get('risk_level', 'unknown')
+                    lines.append(f"    [{i}] 函数: {func}")
+                    lines.append(f"        风险等级: {risk.upper()}")
+                    if finding.get('is_user_input_dependent'):
+                        lines.append(f"        依赖用户输入: 是")
+            
+            fp_filtered = result.semantic_analysis.get('false_positive_filtered', [])
+            if fp_filtered:
+                lines.append(f"\n  过滤的误报 ({len(fp_filtered)} 项):")
+                for i, fp in enumerate(fp_filtered[:3], 1):
+                    orig = fp.get('original_vulnerability', {})
+                    reason = fp.get('reason', 'unknown')
+                    lines.append(f"    [{i}] {orig.get('category', 'unknown')}: {reason}")
+            
+            high_conf = result.semantic_analysis.get('high_confidence_findings', [])
+            if high_conf:
+                lines.append(f"\n  高置信度漏洞 ({len(high_conf)} 项):")
+                for i, hc in enumerate(high_conf[:3], 1):
+                    vuln = hc.get('vulnerability', {})
+                    conf = hc.get('adjusted_confidence', 0)
+                    lines.append(f"    [{i}] {vuln.get('category', 'unknown')}: 置信度 {conf:.2%}")
+        
         if result.supply_chain:
             lines.append("-" * 60)
             lines.append("供应链安全检测结果:")
@@ -667,6 +788,16 @@ def main():
         type=str,
         help='将报告保存到指定文件'
     )
+    scan_parser.add_argument(
+        '--enable-semantic',
+        action='store_true',
+        help='启用语义分析 (启发式分析 + 可选ML模型)'
+    )
+    scan_parser.add_argument(
+        '--use-ml-model',
+        action='store_true',
+        help='使用CodeBERT等机器学习模型进行语义分析 (需要transformers库)'
+    )
     
     check_parser = subparsers.add_parser('check', help='检查特定包的安全性')
     check_parser.add_argument('package', help='要检查的包名')
@@ -730,6 +861,8 @@ def main():
                     enable_threat_intel=not args.no_threat_intel,
                     enable_supply_chain=not args.no_supply_chain,
                     enable_refactor=not args.no_refactor,
+                    enable_semantic=getattr(args, 'enable_semantic', False),
+                    use_ml_model=getattr(args, 'use_ml_model', False),
                     recursive=args.recursive
                 )
                 
@@ -755,7 +888,9 @@ def main():
                     enable_nlp=not args.no_nlp,
                     enable_threat_intel=not args.no_threat_intel,
                     enable_supply_chain=not args.no_supply_chain,
-                    enable_refactor=not args.no_refactor
+                    enable_refactor=not args.no_refactor,
+                    enable_semantic=getattr(args, 'enable_semantic', False),
+                    use_ml_model=getattr(args, 'use_ml_model', False)
                 )
                 
                 output = format_output(result, args.output)
